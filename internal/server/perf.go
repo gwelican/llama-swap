@@ -29,21 +29,18 @@ func (s *Server) perfAvailable() bool {
 	return s.perf != nil && s.perf.Enabled()
 }
 
-// handleMetrics serves Prometheus-format performance metrics. Returns 503 when
-// performance monitoring is disabled.
+// handleMetrics serves request counters and available performance metrics.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	s.metrics.counts.writePrometheus(w)
 	if !s.perfAvailable() {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		w.Write([]byte("# performance monitor not available\n"))
 		return
 	}
 	metrics, err := s.perf.Snapshot(r.Context())
 	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		fmt.Fprintf(w, "# %s\n", err)
+		fmt.Fprintf(w, "# performance monitor unavailable: %s\n", err)
 		return
 	}
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	writePrometheus(w, metrics)
 }
 

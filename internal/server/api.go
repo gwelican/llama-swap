@@ -442,18 +442,6 @@ func (s *Server) startPreload() {
 	}()
 }
 
-// handleMetrics serves Prometheus-format performance metrics and the
-// request counter. Performance stats are omitted when monitoring is
-// disabled; the request counter is always present.
-func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	s.metrics.counts.writePrometheus(w)
-	if s.perf == nil {
-		return
-	}
-	s.perf.MetricsHandler().ServeHTTP(w, r)
-}
-
 func handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte("OK"))

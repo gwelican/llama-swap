@@ -212,7 +212,7 @@ func TestServer_APIPerformance_Disabled(t *testing.T) {
 
 	w = httptest.NewRecorder()
 	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestServer_HandleMetrics(t *testing.T) {
