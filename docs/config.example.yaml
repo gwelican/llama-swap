@@ -258,6 +258,27 @@ apiKeys:
   - "${env.API_KEY_1}"
   - "${env.API_KEY_2}"
 
+# auth: the longer form of apiKeys, an ordered chain of auth hooks
+# - optional, cannot be combined with apiKeys
+# - hooks run in order; the first one to allow a request ends the chain
+#   and a request no hook allows gets a 401
+# - hooks:
+#   - apiKeys: allows keys listed in settings.keys, with full access
+#   - authFile: allows keys listed in a YAML file at settings.path (absolute),
+#     each with its own grants; the file is re-read when it changes, without
+#     a config reload. Keys can be stored as SHA-256 hashes. See the API
+#     keys and auth guide for the file format.
+#   - allow: allows every request; must be the last hook
+# - kept commented because this example sets apiKeys above
+#
+# auth:
+#   - use: authFile
+#     settings:
+#       path: /etc/llama-swap/auth.yaml
+#   - use: apiKeys
+#     settings:
+#       keys: ["${env.API_KEY_1}"]
+
 # security: settings that control who may talk to llama-swap
 # - optional, omit the whole block to allow any origin (the legacy default)
 # - llama-swap only sends Access-Control-* headers when the request carries an
@@ -944,7 +965,8 @@ routing:
     use: fifo
     settings:
       fifo:
-        # priority: a dictionary of model ID -> priority
+        # priority: a dictionary of model ID or alias -> priority
+        # - an alias applies to the model it resolves to; list each model once
         # - optional, default: empty dictionary
         # - models default to priority 0
         # - higher priority requests are serviced first in the queue

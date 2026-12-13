@@ -109,6 +109,38 @@ func loadTailcatListenerKey(keyPath string, enabled bool) (*tailcat.PrivateKey, 
 	return privateKey, nil
 }
 
+func serveUnixHTTP(srv *http.Server, path, certFile, keyFile string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("expected an absolute Unix socket path, got %q", path)
+	}
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		return err
+	}
+	defer listener.Close() // ServeTLS can fail before it takes ownership of the listener.
+	if err := os.Chmod(path, 0600); err != nil {
+		return err
+	}
+	if certFile != "" || keyFile != "" {
+		return srv.ServeTLS(listener, certFile, keyFile)
+	}
+	return srv.Serve(listener)
+}
+
+// listenURL formats a listen address as a URL for the startup log. An empty
+// host (the ":8080" default listens on every interface) would print
+// "http://:8080", which is not a valid URL, so it is shown as localhost.
+func listenURL(scheme, addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return scheme + "://" + addr
+	}
+	if host == "" {
+		host = "localhost"
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}
+
 // runValidate loads the configuration from the given sources and prints a
 // short human-readable result to out. It returns 0 when the config loads
 // without error and 1 otherwise. It does not start the server, detect
@@ -126,7 +158,7 @@ func runValidate(configPath, configDir string, out io.Writer) int {
 func main() {
 	flagConfig := flag.String("config", "", "path to config file")
 	flagConfigDir := flag.String("config-dir", "", "directory of *.yml/*.yaml config files (additive to -config)")
-	flagListen := flag.String("listen", "", "listen address (default :8080 or :8443 for TLS)")
+	flagListen := flag.String("listen", "", "TCP address or unix:///absolute/path (default :8080 or :8443 for TLS)")
 	flagCertFile := flag.String("tls-cert-file", "", "TLS certificate file")
 	flagKeyFile := flag.String("tls-key-file", "", "TLS key file")
 	flagListenTailcat := flag.String("listen-tailcat", "", "path to Tailcat server PrivateKey JSON file")
@@ -460,13 +492,18 @@ func main() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
+	socketPath, useUnix := strings.CutPrefix(listenAddr, "unix://")
 	go func() {
 		var startErr error
-		if useTLS {
-			proxyLog.Infof("llama-swap listening with TLS on https://%s", listenAddr)
+		switch {
+		case useUnix:
+			proxyLog.Infof("llama-swap listening on Unix socket %s (TLS=%t)", socketPath, useTLS)
+			startErr = serveUnixHTTP(httpServer, socketPath, *flagCertFile, *flagKeyFile)
+		case useTLS:
+			proxyLog.Infof("llama-swap listening with TLS on %s", listenURL("https", listenAddr))
 			startErr = httpServer.ListenAndServeTLS(*flagCertFile, *flagKeyFile)
-		} else {
-			proxyLog.Infof("llama-swap listening on http://%s", listenAddr)
+		default:
+			proxyLog.Infof("llama-swap listening on %s", listenURL("http", listenAddr))
 			startErr = httpServer.ListenAndServe()
 		}
 		if startErr != nil && !errors.Is(startErr, http.ErrServerClosed) {
@@ -475,7 +512,7 @@ func main() {
 		}
 	}()
 
-	if !swaputil.IsLoopbackAddr(listenAddr) {
+	if !useUnix && !swaputil.IsLoopbackAddr(listenAddr) {
 		_, port, _ := net.SplitHostPort(listenAddr)
 		proxyLog.Infof("llama-swap is reachable by all hosts on the network, use -listen localhost:%s to restrict to loopback only", port)
 	}

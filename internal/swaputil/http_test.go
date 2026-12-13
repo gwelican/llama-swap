@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"net/url"
 	"os"
 	"strconv"
@@ -93,6 +94,26 @@ func TestReplaceRequestModel(t *testing.T) {
 		}
 		assertBodyLength(t, updated, body)
 		assertContextInvalidated(t, updated)
+	})
+
+	t.Run("urlencoded model is extracted again after replace", func(t *testing.T) {
+		form := url.Values{"model": {"public"}, "prompt": {"hello"}}
+		r := withContext(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode())))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		updated, err := ReplaceRequestModel(r, "public", "target")
+		if err != nil {
+			t.Fatalf("ReplaceRequestModel: %v", err)
+		}
+		got, err := ExtractModel(updated)
+		if err != nil {
+			t.Fatalf("ExtractModel: %v", err)
+		}
+		if got != "target" {
+			t.Fatalf("ExtractModel after replace = %q, want target", got)
+		}
+		if got := updated.FormValue("prompt"); got != "hello" {
+			t.Fatalf("prompt = %q, want hello", got)
+		}
 	})
 
 	for _, tc := range []struct {
@@ -1115,5 +1136,47 @@ func TestFetchContext_BodyOverSizeCap(t *testing.T) {
 	var tooLarge *http.MaxBytesError
 	if !errors.As(err, &tooLarge) || tooLarge.Limit != 10 {
 		t.Fatalf("err = %v, want it to wrap *http.MaxBytesError with Limit 10", err)
+	}
+}
+
+func TestReplaceRequestModel_MultipartKeepsFilePartHeaders(t *testing.T) {
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if err := writer.WriteField("model", "public"); err != nil {
+		t.Fatalf("write model: %v", err)
+	}
+	partHeader := make(textproto.MIMEHeader)
+	partHeader.Set("Content-Disposition", `form-data; name="image"; filename="cat.png"`)
+	partHeader.Set("Content-Type", "image/png")
+	part, err := writer.CreatePart(partHeader)
+	if err != nil {
+		t.Fatalf("create part: %v", err)
+	}
+	if _, err := part.Write([]byte("\x89PNG")); err != nil {
+		t.Fatalf("write part: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close multipart: %v", err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body.Bytes()))
+	r.Header.Set("Content-Type", writer.FormDataContentType())
+
+	updated, err := ReplaceRequestModel(r, "public", "target")
+	if err != nil {
+		t.Fatalf("ReplaceRequestModel: %v", err)
+	}
+	if err := updated.ParseMultipartForm(MaxMultiPartSize); err != nil {
+		t.Fatalf("parse multipart: %v", err)
+	}
+	defer updated.MultipartForm.RemoveAll()
+	if got := updated.FormValue("model"); got != "target" {
+		t.Fatalf("model = %q, want target", got)
+	}
+	fileHeader := updated.MultipartForm.File["image"][0]
+	if got := fileHeader.Filename; got != "cat.png" {
+		t.Fatalf("filename = %q, want cat.png", got)
+	}
+	if got := fileHeader.Header.Get("Content-Type"); got != "image/png" {
+		t.Fatalf("file Content-Type = %q, want image/png", got)
 	}
 }

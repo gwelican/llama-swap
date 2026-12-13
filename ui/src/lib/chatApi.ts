@@ -1,6 +1,6 @@
 import type { ChatMessage, ContentPart } from "./types";
 import { playgroundSessionHeaders } from "./playgroundSession";
-import { apiUrl } from "./apiPath";
+import { apiFetch } from "./uiAuth";
 
 export type Endpoint = "v1/chat/completions" | "v1/messages" | "v1/responses";
 
@@ -425,7 +425,7 @@ async function* parseMessagesStream(
     if (done) break;
 
     buffer += decoder.decode(value, { stream: true });
-    const blocks = buffer.split("\n\n");
+    const blocks = buffer.split(/\r?\n\r?\n/);
     buffer = blocks.pop() || "";
 
     for (const block of blocks) {
@@ -473,7 +473,7 @@ async function* parseResponsesStream(
     if (done) break;
 
     buffer += decoder.decode(value, { stream: true });
-    const blocks = buffer.split("\n\n");
+    const blocks = buffer.split(/\r?\n\r?\n/);
     buffer = blocks.pop() || "";
 
     for (const block of blocks) {
@@ -539,7 +539,7 @@ export async function* streamChatCompletion(
   const endpoint = options?.endpoint ?? "v1/chat/completions";
   const send = (timingsPerToken: boolean) => {
     const { url, body } = buildRequest(endpoint, model, messages, { ...options, timingsPerToken });
-    return fetch(apiUrl(url), {
+    return apiFetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

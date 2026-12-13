@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -18,6 +19,11 @@ type activityRepository struct {
 }
 
 var _ store.ActivityRepository = (*activityRepository)(nil)
+
+// Peer requests can be recorded under a short model name. Use the recorded
+// peer ID to group those rows with requests that used the qualified name.
+const activityModelID = `CASE WHEN peer_id != '' AND instr(model_id, peer_id || '/') != 1
+	THEN peer_id || '/' || model_id ELSE model_id END`
 
 // activitySortColumns maps the store's sortable keys onto SQL columns. Only
 // these column names ever reach a query; TestActivity_SortColumnsCoverStoreKeys
@@ -40,6 +46,10 @@ var activitySortColumns = map[string]string{
 	// sort as 0, the same value the UI shows as a dash.
 	"draft_acc_per_round": "CASE WHEN draft_rounds > 0 THEN CAST(draft_acc_tokens AS REAL) / draft_rounds ELSE 0 END",
 	"draft_per_round":     "CASE WHEN draft_rounds > 0 THEN CAST(draft_tokens AS REAL) / draft_rounds ELSE 0 END",
+	"prompt_ms":           "prompt_ms",
+	"decode_ms":           "decode_ms",
+	"queue_ms":            "queue_ms",
+	"cache_restore_ms":    "cache_restore_ms",
 	"prompt_speed":        "prompt_per_second",
 	"gen_speed":           "tokens_per_second",
 	"duration":            "duration_ms",
@@ -58,9 +68,9 @@ func (r *activityRepository) Insert(ctx context.Context, entry store.ActivityLog
 		INSERT INTO activity (
 			ts_created, src, model_id, req_path, resp_content_type, resp_status_code,
 			cache_tokens, draft_tokens, draft_acc_tokens, draft_rounds, input_tokens, output_tokens,
-			prompt_per_second, tokens_per_second, duration_ms, error_msg, metadata_json,
+			prompt_ms, decode_ms, queue_ms, cache_restore_ms, prompt_per_second, tokens_per_second, duration_ms, error_msg, metadata_json,
 			task, route, peer_id, reasoning_tokens, capture_id
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		entry.Timestamp.Unix(),
 		entry.Src,
 		entry.Model,
@@ -73,6 +83,10 @@ func (r *activityRepository) Insert(ctx context.Context, entry store.ActivityLog
 		entry.Tokens.DraftRounds,
 		entry.Tokens.InputTokens,
 		entry.Tokens.OutputTokens,
+		entry.Tokens.PromptMs,
+		entry.Tokens.DecodeMs,
+		entry.Tokens.QueueMs,
+		entry.Tokens.CacheRestoreMs,
 		entry.Tokens.PromptPerSecond,
 		entry.Tokens.TokensPerSecond,
 		entry.DurationMs,
@@ -109,7 +123,7 @@ func (r *activityRepository) List(ctx context.Context, query store.ActivityQuery
 		SELECT
 			id, ts_created, src, model_id, req_path, resp_content_type, resp_status_code,
 			cache_tokens, draft_tokens, draft_acc_tokens, draft_rounds, input_tokens, output_tokens,
-			prompt_per_second, tokens_per_second, duration_ms, error_msg, metadata_json,
+			prompt_ms, decode_ms, queue_ms, cache_restore_ms, prompt_per_second, tokens_per_second, duration_ms, error_msg, metadata_json,
 			task, route, peer_id, reasoning_tokens, capture_id
 		FROM activity`+where+activityOrderBy(query)+`
 		LIMIT ? OFFSET ?`,
@@ -167,6 +181,146 @@ func (r *activityRepository) Stats(ctx context.Context, query store.ActivityStat
 	stats.PromptHistogram = store.NewHistogram(promptValues)
 	stats.GenerationHistogram = store.NewHistogram(genValues)
 	return stats, nil
+}
+
+func (r *activityRepository) Overview(ctx context.Context, filter store.ActivityFilter, bucket time.Duration) (store.ActivityOverview, error) {
+	seconds := int64(bucket / time.Second)
+	start, end := filter.Start.Unix(), filter.End.Unix()
+	if seconds < 1 || filter.Start.IsZero() || filter.End.IsZero() || end < start {
+		return store.ActivityOverview{}, fmt.Errorf("invalid activity overview window")
+	}
+
+	starts := activityBucketStarts(start, end, seconds, filter.BucketZone)
+	overview := store.ActivityOverview{
+		Start: start, End: end, BucketSeconds: seconds,
+		Buckets: activityUsageBuckets(starts),
+		Models:  []store.ActivityModelUsage{}, RecordedModels: []store.RecordedActivityModel{},
+	}
+	queryStarts := starts
+	hour := int64(time.Hour / time.Second)
+	if seconds > hour && seconds%hour == 0 {
+		queryStarts = activityBucketStarts(start, end, hour, filter.BucketZone)
+		overview.HourlyTokens = activityUsageBuckets(queryStarts)
+	}
+	bounds, err := json.Marshal(append(queryStarts, end+1))
+	if err != nil {
+		return store.ActivityOverview{}, err
+	}
+
+	where, args := activityWhere(filter)
+	rows, err := r.db.QueryContext(ctx, `
+		WITH bounds AS (
+			SELECT key AS bucket, value AS lo, LEAD(value) OVER (ORDER BY key) AS hi
+			FROM json_each(?)
+		)
+		SELECT bucket, (`+activityModelID+`) AS qualified_model, COUNT(*),
+		       SUM(resp_status_code >= 400), SUM(MAX(input_tokens, 0)),
+		       SUM(MAX(output_tokens, 0)), SUM(MAX(MIN(cache_tokens, input_tokens), 0))
+		FROM bounds CROSS JOIN activity ON ts_created >= lo AND ts_created < hi`+where+`
+		GROUP BY bucket, qualified_model`, append([]any{string(bounds)}, args...)...)
+	if err != nil {
+		return store.ActivityOverview{}, err
+	}
+	defer rows.Close()
+
+	byModel := make(map[string]store.ActivityUsage)
+	for rows.Next() {
+		var bucketIndex int
+		var model string
+		var usage store.ActivityUsage
+		if err := rows.Scan(&bucketIndex, &model, &usage.Requests, &usage.HTTPError,
+			&usage.InputTokens, &usage.OutputTokens, &usage.CacheTokens); err != nil {
+			return store.ActivityOverview{}, err
+		}
+		overview.Buckets[activityBucketIndex(starts, max(start, queryStarts[bucketIndex]))].Add(usage)
+		if len(overview.HourlyTokens) > 0 {
+			overview.HourlyTokens[bucketIndex].Add(usage)
+		}
+		total := byModel[model]
+		total.Add(usage)
+		byModel[model] = total
+	}
+	if err := rows.Err(); err != nil {
+		return store.ActivityOverview{}, err
+	}
+	for model, usage := range byModel {
+		overview.Models = append(overview.Models, store.ActivityModelUsage{Model: model, ActivityUsage: usage})
+	}
+	sort.Slice(overview.Models, func(i, j int) bool {
+		return overview.Models[i].Model < overview.Models[j].Model
+	})
+
+	overview.RecordedModels, err = r.activityRecordedModels(ctx)
+	return overview, err
+}
+
+func activityUsageBuckets(starts []int64) []store.ActivityUsageBucket {
+	buckets := make([]store.ActivityUsageBucket, len(starts))
+	for i, start := range starts {
+		buckets[i].Start = start
+	}
+	return buckets
+}
+
+func activityBucketStarts(start, end, seconds int64, zone *time.Location) []int64 {
+	if zone == nil {
+		zone = time.UTC
+	}
+	const day = int64(24 * time.Hour / time.Second)
+	var starts []int64
+	// Start before the window so its first partial bucket keeps its local boundary.
+	cursor := start - seconds
+	if seconds == day {
+		cursor -= day
+	}
+	for cursor <= end {
+		local := time.Unix(cursor, 0).In(zone)
+		_, offset := local.Zone()
+		wall := cursor + int64(offset)
+		remainder := (wall%seconds + seconds) % seconds
+		first, last := local.ZoneBounds()
+		boundary := remainder == 0
+		if !first.IsZero() && cursor == first.Unix() {
+			// A clock change can split an hour, but only starts a new day if the date changed.
+			previous := local.Add(-time.Second)
+			boundary = seconds != day || previous.YearDay() != local.YearDay()
+		}
+		if boundary {
+			if cursor <= start {
+				starts = starts[:0]
+			}
+			starts = append(starts, cursor)
+		}
+		next := cursor + seconds - remainder
+		if !last.IsZero() && last.Unix() > cursor {
+			next = min(next, last.Unix())
+		}
+		cursor = next
+	}
+	return starts
+}
+
+func activityBucketIndex(starts []int64, timestamp int64) int {
+	return sort.Search(len(starts), func(i int) bool { return starts[i] > timestamp }) - 1
+}
+
+func (r *activityRepository) activityRecordedModels(ctx context.Context) ([]store.RecordedActivityModel, error) {
+	catalog, err := r.db.QueryContext(ctx, `
+		SELECT (`+activityModelID+`) AS qualified_model, MAX(peer_id)
+		FROM activity WHERE model_id != '' GROUP BY qualified_model ORDER BY qualified_model`)
+	if err != nil {
+		return nil, err
+	}
+	defer catalog.Close()
+	models := []store.RecordedActivityModel{}
+	for catalog.Next() {
+		var model store.RecordedActivityModel
+		if err := catalog.Scan(&model.ID, &model.PeerID); err != nil {
+			return nil, err
+		}
+		models = append(models, model)
+	}
+	return models, catalog.Err()
 }
 
 // speedValues reads both histogram source columns in a single scan. Zero
@@ -243,19 +397,24 @@ func activityWhere(filter store.ActivityFilter) (string, []any) {
 	var conditions []string
 	var args []any
 
-	models := make([]string, 0, len(filter.Models))
-	for _, model := range filter.Models {
-		if model = strings.TrimSpace(model); model != "" {
-			models = append(models, model)
+	addModels := func(column string, values []string) {
+		models := make([]string, 0, len(values))
+		for _, model := range values {
+			if model = strings.TrimSpace(model); model != "" {
+				models = append(models, model)
+			}
 		}
-	}
-	if len(models) > 0 {
+		if len(models) == 0 {
+			return
+		}
 		placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(models)), ", ")
-		conditions = append(conditions, "model_id IN ("+placeholders+")")
+		conditions = append(conditions, column+" IN ("+placeholders+")")
 		for _, model := range models {
 			args = append(args, model)
 		}
 	}
+	addModels("model_id", filter.Models)
+	addModels("("+activityModelID+")", filter.ModelScope)
 
 	if !filter.Start.IsZero() {
 		conditions = append(conditions, "ts_created >= ?")
@@ -319,6 +478,10 @@ func scanActivity(scanner activityScanner) (store.ActivityLogEntry, error) {
 		&entry.Tokens.DraftRounds,
 		&entry.Tokens.InputTokens,
 		&entry.Tokens.OutputTokens,
+		&entry.Tokens.PromptMs,
+		&entry.Tokens.DecodeMs,
+		&entry.Tokens.QueueMs,
+		&entry.Tokens.CacheRestoreMs,
 		&entry.Tokens.PromptPerSecond,
 		&entry.Tokens.TokensPerSecond,
 		&entry.DurationMs,

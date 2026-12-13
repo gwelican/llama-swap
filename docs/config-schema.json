@@ -1209,7 +1209,74 @@
                 "minLength": 1
             },
             "default": [],
-            "description": "Require an API key when making requests to inference endpoints. When empty, authorization will not be checked. Each key is a non-empty string."
+            "description": "Require an API key when making requests to inference endpoints. When empty, authorization will not be checked. Each key is a non-empty string. Cannot be combined with auth; the same keys go in an apiKeys hook there."
+        },
+        "auth": {
+            "type": ["array", "null"],
+            "minItems": 1,
+            "description": "Ordered chain of auth hooks. Hooks run in order and the first to allow a request ends the chain; a request no hook allows gets a 401. When auth is not set, apiKeys (if any) is used, otherwise every request is allowed. Cannot be combined with apiKeys.",
+            "items": {
+                "type": "object",
+                "required": ["use"],
+                "properties": {
+                    "use": {
+                        "type": "string",
+                        "enum": ["allow", "apiKeys", "authFile"],
+                        "description": "Auth hook to run: allow (allows every request; must be last), apiKeys (keys listed in the config), authFile (keys and their grants in a YAML file that is re-read when it changes)."
+                    },
+                    "settings": {
+                        "description": "Settings for the hook named in `use`."
+                    }
+                },
+                "additionalProperties": false,
+                "allOf": [
+                    {
+                        "if": {"properties": {"use": {"const": "allow"}}},
+                        "then": {"properties": {"settings": {"type": "null"}}}
+                    },
+                    {
+                        "if": {"properties": {"use": {"const": "apiKeys"}}},
+                        "then": {
+                            "required": ["settings"],
+                            "properties": {
+                                "settings": {
+                                    "type": "object",
+                                    "required": ["keys"],
+                                    "properties": {
+                                        "keys": {
+                                            "type": "array",
+                                            "minItems": 1,
+                                            "items": {"type": "string", "minLength": 1, "pattern": "^[^ ]+$"},
+                                            "description": "Accepted API keys. Same rules as top-level apiKeys: non-empty, no spaces."
+                                        }
+                                    },
+                                    "additionalProperties": false
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "if": {"properties": {"use": {"const": "authFile"}}},
+                        "then": {
+                            "required": ["settings"],
+                            "properties": {
+                                "settings": {
+                                    "type": "object",
+                                    "required": ["path"],
+                                    "properties": {
+                                        "path": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "description": "Absolute path to the YAML file of roles and keys. A missing or invalid file stops llama-swap from starting; changes are picked up within about 2 seconds without a config reload, and while the file is invalid every key in it is refused."
+                                        }
+                                    },
+                                    "additionalProperties": false
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
         },
         "tailcat": {
             "type": "object",
@@ -1502,7 +1569,7 @@
                                     "properties": {
                                         "priority": {
                                             "type": "object",
-                                            "description": "Per-model priority. Keys are model IDs, values are integers (default 0). Higher values are serviced first.",
+                                            "description": "Per-model priority. Keys are model IDs or aliases (each model at most once), values are integers (default 0). Higher values are serviced first.",
                                             "additionalProperties": {
                                                 "type": "integer"
                                             }
@@ -1584,6 +1651,10 @@
         }
     },
     "allOf": [
+        {
+            "if": {"required": ["auth"], "properties": {"auth": {"type": "array"}}},
+            "then": {"properties": {"apiKeys": {"maxItems": 0}}}
+        },
         {
             "if": {
                 "required": ["routing"],
