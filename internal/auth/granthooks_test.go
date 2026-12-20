@@ -98,6 +98,37 @@ grants:
 	}
 }
 
+func TestAuth_GrantHookTailcatNode(t *testing.T) {
+	alice := "nodekey:" + strings.Repeat("ab", 32)
+	bob := "nodekey:" + strings.Repeat("cd", 32)
+	hooks := mustGrantHooks(t, `
+grants:
+  - use: tailcatNode
+    settings: {nodes: [`+alice+`]}
+    grants: [operator]
+  - use: tailcatNode
+    settings: {nodes: ["*"]}
+    grants: [upstream]
+`)
+	for _, c := range []struct {
+		node             string
+		operator, anyone bool
+	}{
+		{alice, true, true},
+		{bob, false, true},
+		{"", false, false}, // not a Tailcat request, even for "*"
+	} {
+		r, id := grantRequest("10.0.0.1:1", "")
+		id.SetTailcatNode(c.node)
+		bag, err := hooks[0].Grants(r, id)
+		require.NoError(t, err)
+		assert.Equal(t, c.operator, bag.Has(grant.Operator), c.node)
+		bag, err = hooks[1].Grants(r, id)
+		require.NoError(t, err)
+		assert.Equal(t, c.anyone, bag.Has(grant.Upstream), c.node)
+	}
+}
+
 func TestAuth_GrantHookHeader(t *testing.T) {
 	hooks := mustGrantHooks(t, `
 grants:
@@ -250,7 +281,7 @@ func TestAuth_HeaderFlag(t *testing.T) {
 	assert.False(t, HeaderFlagTrue(request("", allowed), FlagNoCapture), "header not sent")
 	assert.False(t, HeaderFlagTrue(request("1"), FlagNoCapture), "grant not held")
 	assert.False(t, HeaderFlagTrue(request("1", grant.AllowHeaderFlag("priority")), FlagNoCapture))
-	assert.True(t, HeaderFlagTrue(request("1", grant.Root), FlagNoCapture), "root holds every grant")
+	assert.True(t, HeaderFlagTrue(request("1", grant.FullAccess...), FlagNoCapture), "full access allows every flag")
 	assert.False(t, HeaderFlagTrue(httptest.NewRequest(http.MethodGet, "/", nil), FlagNoCapture), "no identity")
 
 	v, ok := HeaderFlag(request("yes", allowed), FlagNoCapture)

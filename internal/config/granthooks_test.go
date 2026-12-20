@@ -92,7 +92,7 @@ func indent(s string) string {
 
 func TestConfig_GrantHooksLoadErrors(t *testing.T) {
 	for _, c := range []struct{ name, yaml, want string }{
-		{"unknown hook", "grants:\n  - use: geoip\n    settings: {}\n", `unknown grant hook "geoip", valid hooks are: header, keyName, rules, sourceIP`},
+		{"unknown hook", "grants:\n  - use: geoip\n    settings: {}\n", `unknown grant hook "geoip", valid hooks are: header, keyName, rules, sourceIP, tailcatNode`},
 		{"missing use", "grants:\n  - settings: {}\n", "grant hook is missing `use`"},
 		{"missing settings", "grants:\n  - use: sourceIP\n    grants: [operator]\n", `grant hook "sourceIP" needs settings`},
 		{"unknown key", "grants:\n  - use: sourceIP\n    when: x\n", "unknown grant hook key"},
@@ -102,17 +102,20 @@ func TestConfig_GrantHooksLoadErrors(t *testing.T) {
 		{"mapped cidr", "grants:\n  - use: sourceIP\n    settings: {cidrs: [\"::ffff:10.0.0.0/104\"]}\n    grants: [operator]\n", "is an IPv4-mapped IPv6 CIDR; use the IPv4 form"},
 		{"mapped cidr in rules", "grants:\n  - use: rules\n    settings: {rules: [{when: \"sourceIP(::ffff:10.0.0.0/104)\", grants: [operator]}]}\n", "is an IPv4-mapped IPv6 CIDR"},
 		{"no grants", "grants:\n  - use: sourceIP\n    settings: {cidrs: [10.0.0.0/8]}\n", "grants[0] (sourceIP): grants: at least one grant is required"},
-		{"root", "grants:\n  - use: sourceIP\n    settings: {cidrs: [10.0.0.0/8]}\n    grants: [inference, root]\n", "grants[0] (sourceIP): grants[1]: root cannot be added by a grant hook"},
+		{"root", "grants:\n  - use: sourceIP\n    settings: {cidrs: [10.0.0.0/8]}\n    grants: [inference, root]\n", `grant "root" was removed`},
 		{"unknown grant", "grants:\n  - use: sourceIP\n    settings: {cidrs: [10.0.0.0/8]}\n    grants: [admin]\n", "unknown grant, valid grants are"},
 		{"no names", "grants:\n  - use: keyName\n    settings: {names: []}\n    grants: [operator]\n", "settings.names: at least one name is required"},
 		{"bad name pattern", "grants:\n  - use: keyName\n    settings: {names: [\"ci-[\"]}\n    grants: [operator]\n", "settings.names[0]"},
+		{"no nodes", "grants:\n  - use: tailcatNode\n    settings: {nodes: []}\n    grants: [operator]\n", "settings.nodes: at least one node key is required"},
+		{"bad node", "grants:\n  - use: tailcatNode\n    settings: {nodes: [\"nodekey:zz\"]}\n    grants: [operator]\n", "settings.nodes[0]: must be a full canonical nodekey"},
+		{"bad node in rules", "grants:\n  - use: rules\n    settings: {rules: [{when: \"tailcatNode(abc)\", grants: [operator]}]}\n", "tailcatNode: nodes[0]: must be a full canonical nodekey"},
 		{"no header name", "grants:\n  - use: header\n    settings: {values: [a]}\n    grants: [operator]\n", "settings.name: a header name is required"},
 		{"bad header name", "grants:\n  - use: header\n    settings: {name: \"X Team\"}\n    grants: [operator]\n", "is not a valid header name"},
 		{"no rules", "grants:\n  - use: rules\n    settings: {rules: []}\n", "settings.rules: at least one rule is required"},
 		{"rules with hook grants", "grants:\n  - use: rules\n    settings: {rules: [{when: \"keyName(a)\", grants: [operator]}]}\n    grants: [operator]\n", "grants[0] (rules): grants: leave empty; each rule lists its own grants"},
 		{"rule without when", "grants:\n  - use: rules\n    settings: {rules: [{grants: [operator]}]}\n", "settings.rules[0].when: an expression is required"},
 		{"rule without grants", "grants:\n  - use: rules\n    settings: {rules: [{when: \"keyName(a)\"}]}\n", "settings.rules[0].grants: at least one grant is required"},
-		{"rule grants root", "grants:\n  - use: rules\n    settings: {rules: [{when: \"keyName(a)\", grants: [root]}]}\n", "settings.rules[0].grants[0]: root cannot be added"},
+		{"rule grants root", "grants:\n  - use: rules\n    settings: {rules: [{when: \"keyName(a)\", grants: [root]}]}\n", `grant "root" was removed`},
 		{"rule unknown key", "grants:\n  - use: rules\n    settings: {rules: [{whn: \"keyName(a)\", grants: [operator]}]}\n", "field whn not found"},
 		{"bad expression", "grants:\n  - use: rules\n    settings: {rules: [{when: \"keyName(a) &\", grants: [operator]}]}\n", "when: col 13: expression ends early"},
 	} {
@@ -158,7 +161,7 @@ func TestConfig_GrantExpr(t *testing.T) {
 		{"keyName(a,)", "col 11: empty argument"},
 		{`keyName("a)`, "unterminated quoted argument"},
 		{`keyName("a" b)`, "col 13: expected , or ) after an argument"},
-		{"geoip(us)", `col 1: unknown condition "geoip", valid conditions are: header, keyName, sourceIP`},
+		{"geoip(us)", `col 1: unknown condition "geoip", valid conditions are: header, keyName, sourceIP, tailcatNode`},
 		{"rules(x)", `unknown condition "rules"`},
 		{"keyName(a) keyName(b)", `col 12: unexpected 'k', expected & or |`},
 		{"(keyName(a)", "col 12: expected )"},
@@ -206,6 +209,7 @@ func TestConfig_GrantExprRenderRoundTrips(t *testing.T) {
 		"keyName(a, b) | sourceIP(10.0.0.0/8) & header(X-A)",
 		"(keyName(a) | keyName(b)) & header(X-A, \"x, y\", \"q\\\"t\", \" pad \")",
 		"keyName(a) & (keyName(b) | (keyName(c) & keyName(d)))",
+		"keyName(a) & tailcatNode(nodekey:" + strings.Repeat("ab", 32) + ", *)",
 	} {
 		n, err := ParseGrantExpr(src)
 		require.NoError(t, err, src)

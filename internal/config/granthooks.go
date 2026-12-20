@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/mostlygeek/llama-swap/internal/auth/grant"
+	"github.com/mostlygeek/llama-swap/internal/tailcat"
 	"gopkg.in/yaml.v3"
 )
 
@@ -19,6 +20,7 @@ const (
 	GrantHookSourceIP GrantHookName = "sourceIP"
 	GrantHookKeyName  GrantHookName = "keyName"
 	GrantHookHeader   GrantHookName = "header"
+	GrantHookTailcat  GrantHookName = "tailcatNode"
 	GrantHookRules    GrantHookName = "rules"
 )
 
@@ -44,6 +46,7 @@ var grantHookSettings = map[GrantHookName]func() GrantSettings{
 	GrantHookSourceIP: func() GrantSettings { return &GrantSourceIPSettings{} },
 	GrantHookKeyName:  func() GrantSettings { return &GrantKeyNameSettings{} },
 	GrantHookHeader:   func() GrantSettings { return &GrantHeaderSettings{} },
+	GrantHookTailcat:  func() GrantSettings { return &GrantTailcatNodeSettings{} },
 	GrantHookRules:    func() GrantSettings { return &GrantRulesSettings{} },
 }
 
@@ -56,6 +59,7 @@ var grantConditions = map[GrantHookName]func(args []string) GrantSettings{
 	GrantHookHeader: func(args []string) GrantSettings {
 		return &GrantHeaderSettings{Name: args[0], Values: args[1:]}
 	},
+	GrantHookTailcat: func(args []string) GrantSettings { return &GrantTailcatNodeSettings{Nodes: args} },
 }
 
 func joinGrantHookNames[V any](m map[GrantHookName]V) string {
@@ -146,6 +150,29 @@ func (s *GrantHeaderSettings) Validate() error {
 	return nil
 }
 
+// GrantTailcatNodeSettings matches a request that arrived over the Tailcat
+// listener from one of Nodes, the client node keys Tailcat authenticated.
+// TailcatAllowAll matches every Tailcat client.
+type GrantTailcatNodeSettings struct {
+	Nodes []string `yaml:"nodes"`
+}
+
+func (s *GrantTailcatNodeSettings) Validate() error {
+	if len(s.Nodes) == 0 {
+		return fmt.Errorf("nodes: at least one node key is required")
+	}
+	for i, n := range s.Nodes {
+		if n == TailcatAllowAll {
+			continue
+		}
+		canonical, err := tailcat.ValidateNodePublic(n)
+		if err != nil || canonical != n {
+			return fmt.Errorf("nodes[%d]: must be a full canonical nodekey: public key or \"*\"", i)
+		}
+	}
+	return nil
+}
+
 // GrantRulesSettings are the settings of the rules hook.
 type GrantRulesSettings struct {
 	Rules []GrantRule `yaml:"rules"`
@@ -176,11 +203,6 @@ func (s *GrantRulesSettings) Validate() error {
 func validateAddedGrants(grants grant.List) error {
 	if len(grants) == 0 {
 		return fmt.Errorf("grants: at least one grant is required")
-	}
-	for i, g := range grants {
-		if g.Name() == grant.Root.Name() {
-			return fmt.Errorf("grants[%d]: root cannot be added by a grant hook", i)
-		}
 	}
 	return nil
 }
