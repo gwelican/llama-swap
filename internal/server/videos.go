@@ -10,26 +10,66 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/router"
 	"github.com/mostlygeek/llama-swap/internal/server/async"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
-// OpenAI style video generation. POST /v1/videos answers with a job right
-// away and the video is made in the background. Only the create request names
-// a model, so the job is tracked both to keep the model from being swapped out
-// and to route the requests that follow by job ID.
+// Image and video generation run in the background. Only the create request
+// names a model. Tracking the job keeps the model loaded and routes later
+// requests by job ID.
+
+// generationAPI describes how a model server creates and tracks jobs.
+type generationAPI struct {
+	// createPath makes a job. jobsPath + "/" + ID reads its status.
+	createPath string
+	jobsPath   string
+	// cancelMethod and cancelSuffix cancel a job, the suffix being added to
+	// the path of its status.
+	cancelMethod string
+	cancelSuffix string
+	// slowCancel is set when a cancelled job is only asked to stop. Its status
+	// tells when it did.
+	slowCancel bool
+	status     func(body []byte) (async.Status, error)
+	// inlineResult is set when the status of a completed job contains the
+	// generated media, so reading the status is also the download.
+	inlineResult bool
+	// ownModelParam is set when the server has its own meaning for "model" in
+	// the body, so the name that picked the model here must not reach it.
+	ownModelParam bool
+}
 
 const videosPath = "/v1/videos"
 
-// maxVideoStatusBytes bounds a polled status, which is small JSON.
-const maxVideoStatusBytes = 1 << 20
+// openAIVideos is the OpenAI style API.
+var openAIVideos = &generationAPI{
+	createPath:   videosPath,
+	jobsPath:     videosPath,
+	cancelMethod: http.MethodDelete,
+	status:       videoStatus,
+}
 
-// videoJob is the async.Backend for /v1/videos.
-type videoJob struct {
+var generationAPIs = []*generationAPI{openAIVideos, sdcppJobs}
+
+func isGenerationCreate(r *http.Request) bool {
+	return r.Method == http.MethodPost && (r.URL.Path == sdcppImagesPath || slices.ContainsFunc(generationAPIs, func(api *generationAPI) bool {
+		return r.URL.Path == api.createPath
+	}))
+}
+
+// maxGenerationStatusBytes bounds a status, which is small JSON once the contents
+// of long strings are left out.
+const maxGenerationStatusBytes = 1 << 20
+
+// generationJob is the async.Backend for a generationAPI.
+type generationJob struct {
+	api   *generationAPI
 	id    string
 	model string
 	wait  time.Duration
@@ -37,18 +77,27 @@ type videoJob struct {
 	// auth has the credentials the job was created with. A model server that
 	// checks them wants them for polling and cancelling too.
 	auth http.Header
+	// host is the Host the job was created with, which the model server is
+	// known to accept.
+	host string
+	// tailcat is set when a Tailcat client created the job, for which the model
+	// had to be one that Tailcat exposes.
+	tailcat bool
+	// completed is only used by Poll, which is never called concurrently.
+	completed bool
 }
 
-func (j *videoJob) ID() string          { return j.id }
-func (j *videoJob) Model() string       { return j.model }
-func (j *videoJob) Wait() time.Duration { return j.wait }
+func (j *generationJob) ID() string          { return j.id }
+func (j *generationJob) Model() string       { return j.model }
+func (j *generationJob) Wait() time.Duration { return j.wait }
 
 // send makes a request about the job. gone means there is no job to ask about.
-func (j *videoJob) send(ctx context.Context, method string) (body []byte, gone bool, err error) {
-	r, err := http.NewRequestWithContext(ctx, method, videosPath+"/"+url.PathEscape(j.id), nil)
+func (j *generationJob) send(ctx context.Context, method, suffix string) (body []byte, gone bool, err error) {
+	r, err := http.NewRequestWithContext(ctx, method, j.api.jobsPath+"/"+url.PathEscape(j.id)+suffix, nil)
 	if err != nil {
 		return nil, false, err
 	}
+	r.Host = j.host
 	maps.Copy(r.Header, j.auth)
 	w := &pollRecorder{header: make(http.Header)}
 	if !j.lease.Serve(w, r) {
@@ -61,20 +110,32 @@ func (j *videoJob) send(ctx context.Context, method string) (body []byte, gone b
 	case w.status < 200 || w.status > 299:
 		return nil, false, fmt.Errorf("%s answered %d", method, w.status)
 	}
-	return w.body.Bytes(), false, nil
+	return w.body.buf.Bytes(), false, nil
 }
 
-func (j *videoJob) Poll(ctx context.Context) (async.Status, error) {
-	body, gone, err := j.send(ctx, http.MethodGet)
+func (j *generationJob) Poll(ctx context.Context) (async.Status, error) {
+	// Once completed, all there is to learn is whether the server still has the
+	// job. HEAD does that without sending the whole result with every poll.
+	if j.completed && j.api.inlineResult {
+		_, gone, err := j.send(ctx, http.MethodHead, "")
+		if gone || err != nil {
+			return async.Status{State: async.Gone}, err
+		}
+		return async.Status{State: async.Completed, Progress: -1}, nil
+	}
+
+	body, gone, err := j.send(ctx, http.MethodGet, "")
 	if gone || err != nil {
 		return async.Status{State: async.Gone}, err
 	}
-	return videoStatus(body)
+	status, err := j.api.status(body)
+	j.completed = err == nil && status.State == async.Completed
+	return status, err
 }
 
-func (j *videoJob) Cancel(ctx context.Context) error {
-	_, _, err := j.send(ctx, http.MethodDelete)
-	return err
+func (j *generationJob) Cancel(ctx context.Context) (stopped bool, err error) {
+	_, gone, err := j.send(ctx, j.api.cancelMethod, j.api.cancelSuffix)
+	return gone || !j.api.slowCancel, err
 }
 
 func videoStatus(body []byte) (async.Status, error) {
@@ -97,8 +158,8 @@ func videoStatus(body []byte) (async.Status, error) {
 	return status, nil
 }
 
-// handleVideoCreate forwards POST /v1/videos and tracks the job it returns.
-func (s *Server) handleVideoCreate(w http.ResponseWriter, r *http.Request) {
+// handleGenerationCreate forwards a request that creates a job and tracks the job.
+func (s *Server) handleGenerationCreate(api *generationAPI, w http.ResponseWriter, r *http.Request) {
 	data, err := swaputil.FetchContext(r, s.cfg)
 	if err != nil {
 		swaputil.SendError(w, r, swaputil.ErrNoModelInContext)
@@ -108,8 +169,15 @@ func (s *Server) handleVideoCreate(w http.ResponseWriter, r *http.Request) {
 	// client nothing about models it was not granted.
 	if !s.local.Handles(data.ModelID) {
 		swaputil.SendResponse(w, r, http.StatusNotFound,
-			fmt.Sprintf("no local model %s: %s does not support peer models", data.ModelID, videosPath))
+			fmt.Sprintf("no local model %s: %s does not support peer models", data.ModelID, r.URL.Path))
 		return
+	}
+
+	if api.ownModelParam {
+		if err := dropModelParam(r); err != nil {
+			swaputil.SendResponse(w, r, http.StatusBadRequest, "could not read request body")
+			return
+		}
 	}
 
 	// The job ID is read from the response. Without this header the proxy's
@@ -135,19 +203,40 @@ func (s *Server) handleVideoCreate(w http.ResponseWriter, r *http.Request) {
 		if id != "" && lease.Active() {
 			tracked = true
 			// Polling reports a status that cannot be read here.
-			status, _ := videoStatus(capture.body.Bytes())
-			s.trackTask(r, &videoJob{
+			status, _ := api.status(capture.body.Bytes())
+			s.trackTask(r, &generationJob{
+				api:   api,
 				id:    id,
 				model: data.ModelID,
 				wait:  time.Duration(s.cfg.Models[data.ModelID].Async.Wait) * time.Second,
 				lease: lease,
 				auth:  authHeaders(r.Header),
+				host:  r.Host,
+
+				tailcat: isTailcatRequest(r.Context()),
 			}, status, lease)
 		} else {
-			s.logs.ProxyLogs.Warnf("model %s: no job to follow in the response to %s", data.ModelID, videosPath)
+			s.logs.ProxyLogs.Warnf("model %s: no job to follow in the response to %s", data.ModelID, r.URL.Path)
 		}
 	}
 	capture.send()
+}
+
+// dropModelParam removes "model" from a JSON body.
+func dropModelParam(r *http.Request) error {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	body, err = sjson.DeleteBytes(body, "model")
+	if err != nil {
+		return err
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.Header.Del("Transfer-Encoding")
+	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	r.ContentLength = int64(len(body))
+	return nil
 }
 
 // authHeaders copies the headers a client's credentials can be in.
@@ -188,28 +277,48 @@ func inflightJob(id string, status async.Status) swaputil.InflightJob {
 	return job
 }
 
-// handleVideoJob forwards a request about one job to the model running it. It
+// handleGenerationJob forwards a request about one job to the model running it. It
 // never starts a model: the job was lost when its model stopped.
-func (s *Server) handleVideoJob(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleGenerationJob(api *generationAPI, w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	job, ok := s.lookupVideo(id)
+	job, ok := s.lookupGenerationJob(api, id)
+	if ok && isTailcatRequest(r.Context()) && !job.tailcat && !tailcatModelAllowed(s.cfg.Tailcat.Models, job.model) {
+		ok = false
+	}
 	if !ok {
-		sendVideoNotFound(w, r, id)
+		api.sendNotFound(w, r, id)
 		return
 	}
 	s.routeVia(w, r, job.model, func(w http.ResponseWriter, r *http.Request) {
 		status := &statusWriter{ResponseWriter: w}
+		if api.inlineResult {
+			status.outline = &jsonOutline{}
+			// As in handleGenerationCreate, to be able to read the response.
+			r.Header.Del("Accept-Encoding")
+		}
 		if !job.lease.Serve(status, r) {
 			if !job.lease.Active() {
 				s.tasks.Remove(id)
 			}
-			sendVideoNotFound(w, r, id)
+			api.sendNotFound(w, r, id)
+			return
+		}
+		if api.slowCancel && r.Method == api.cancelMethod && status.code == http.StatusOK {
+			// Even if the client did not stay for the answer.
+			s.tasks.Cancelled(id)
 			return
 		}
 		if status.err != nil || r.Context().Err() != nil {
 			return
 		}
 		switch {
+		case api.inlineResult:
+			if status.code != http.StatusOK {
+				return
+			}
+			if st, err := api.status(status.outline.buf.Bytes()); err == nil && st.State == async.Completed {
+				s.tasks.Collected(id)
+			}
 		case r.Method == http.MethodDelete && status.code >= 200 && status.code <= 299:
 			s.tasks.Remove(id)
 		case isVideoDownload(r) && status.code == http.StatusOK:
@@ -218,13 +327,13 @@ func (s *Server) handleVideoJob(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) lookupVideo(id string) (*videoJob, bool) {
+func (s *Server) lookupGenerationJob(api *generationAPI, id string) (*generationJob, bool) {
 	task, ok := s.tasks.Lookup(id)
 	if !ok {
 		return nil, false
 	}
-	job, ok := task.Backend().(*videoJob)
-	return job, ok
+	job, ok := task.Backend().(*generationJob)
+	return job, ok && job.api == api
 }
 
 // isVideoDownload reports whether r fetches the video itself. OpenAI serves
@@ -238,8 +347,12 @@ func isVideoDownload(r *http.Request) bool {
 	return variant == "" || variant == "video"
 }
 
-func sendVideoNotFound(w http.ResponseWriter, r *http.Request, id string) {
-	swaputil.SendResponse(w, r, http.StatusNotFound, fmt.Sprintf("video %s not found", id))
+func (api *generationAPI) sendNotFound(w http.ResponseWriter, r *http.Request, id string) {
+	kind := "video"
+	if api == sdcppJobs {
+		kind = "job"
+	}
+	swaputil.SendResponse(w, r, http.StatusNotFound, fmt.Sprintf("%s %s not found", kind, id))
 }
 
 // jobCapture holds back a successful JSON response so the job in it can be
@@ -311,6 +424,8 @@ type statusWriter struct {
 	http.ResponseWriter
 	code int
 	err  error
+	// outline, if set, gets a copy of the body.
+	outline *jsonOutline
 }
 
 func (w *statusWriter) WriteHeader(code int) {
@@ -327,6 +442,9 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(b)
 	if err != nil {
 		w.err = err
+	}
+	if w.outline != nil {
+		_, _ = w.outline.Write(b)
 	}
 	return n, err
 }
@@ -353,7 +471,7 @@ func (w *statusWriter) WroteHeader() bool { return w.code != 0 }
 type pollRecorder struct {
 	header http.Header
 	status int
-	body   bytes.Buffer
+	body   jsonOutline
 }
 
 func (r *pollRecorder) Header() http.Header { return r.header }
@@ -368,8 +486,68 @@ func (r *pollRecorder) Write(b []byte) (int, error) {
 	if r.status == 0 {
 		r.status = http.StatusOK
 	}
-	if r.body.Len()+len(b) > maxVideoStatusBytes {
-		return 0, io.ErrShortBuffer
-	}
 	return r.body.Write(b)
+}
+
+// maxOutlineString is how much of each string a jsonOutline keeps.
+const maxOutlineString = 256
+
+// jsonOutline keeps the JSON written to it with long strings cut short, so that
+// a status can be read from a response that also has generated media or a preview
+// in it. The rest is limited to maxGenerationStatusBytes.
+type jsonOutline struct {
+	buf      bytes.Buffer
+	inString bool
+	length   int
+	escape   escapeState
+}
+
+// escapeState is where in an escape sequence a string is. A value from 1 to 4
+// is the number of digits of a \u escape still to come.
+type escapeState int
+
+const (
+	noEscape     escapeState = 0
+	unicodeStart escapeState = 4
+	afterSlash   escapeState = 5
+)
+
+func (s escapeState) next(c byte) escapeState {
+	switch {
+	case s == noEscape && c == '\\':
+		return afterSlash
+	case s == afterSlash && c == 'u':
+		return unicodeStart
+	case s == noEscape || s == afterSlash:
+		return noEscape
+	}
+	return s - 1
+}
+
+func (o *jsonOutline) Write(p []byte) (int, error) {
+	for i, c := range p {
+		keep := true
+		switch {
+		case !o.inString:
+			o.inString = c == '"'
+			o.length = 0
+		case c == '"' && o.escape == noEscape:
+			o.inString = false
+		default:
+			// An escape is kept or dropped as a whole.
+			if o.escape == noEscape {
+				o.length++
+			}
+			keep = o.length <= maxOutlineString
+			o.escape = o.escape.next(c)
+		}
+		if !keep {
+			continue
+		}
+		if o.buf.Len() >= maxGenerationStatusBytes {
+			return i, io.ErrShortBuffer
+		}
+		o.buf.WriteByte(c)
+	}
+	return len(p), nil
 }

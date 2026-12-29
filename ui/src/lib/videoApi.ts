@@ -1,33 +1,36 @@
-import type { VideoGenerationRequest, VideoJob } from "./types";
+import type { VideoGenerationRequest, GenerationJob } from "./types";
 import { playgroundSessionHeaders } from "./playgroundSession";
 import { apiFetch } from "./uiAuth";
 
-export const VIDEO_POLL_MS = 2_000;
+export const GENERATION_POLL_MS = 2_000;
 /** Failed status requests in a row before giving up on a job. */
 const MAX_POLL_FAILURES = 5;
-export const VIDEO_DELETE_TIMEOUT_MS = 30_000;
+export const GENERATION_DELETE_TIMEOUT_MS = 30_000;
 
 /** The job no longer exists, usually because its model was stopped. */
-export class VideoNotFoundError extends Error {
+export class GenerationJobNotFoundError extends Error {
   constructor() {
-    super("The video no longer exists. Its model was probably stopped before it was downloaded.");
-    this.name = "VideoNotFoundError";
+    super("The generation job no longer exists. Its model may have stopped.");
+    this.name = "GenerationJobNotFoundError";
   }
 }
 
-async function request(path: string, init: RequestInit): Promise<Response> {
-  const response = await apiFetch(`/v1/videos${path}`, {
+/** Set aboutJob for a path with a job ID in it, which may no longer exist. */
+export async function generationRequest(path: string, init: RequestInit, aboutJob = false): Promise<Response> {
+  const response = await apiFetch(path, {
     ...init,
     headers: { ...init.headers, ...playgroundSessionHeaders },
   });
   if (response.ok) return response;
-  if (path && response.status === 404) throw new VideoNotFoundError();
-  throw new Error(`Video API error: ${response.status} - ${await response.text()}`);
+  if (aboutJob && (response.status === 404 || response.status === 410)) throw new GenerationJobNotFoundError();
+  throw new Error(`Generation API error: ${response.status} - ${await response.text()}`);
 }
 
+const jobPath = (id: string) => `/v1/videos/${encodeURIComponent(id)}`;
+
 /** Resolves once the model is loaded and has accepted the job. */
-export async function createVideo(body: VideoGenerationRequest, signal?: AbortSignal): Promise<VideoJob> {
-  const response = await request("", {
+export async function createVideo(body: VideoGenerationRequest, signal?: AbortSignal): Promise<GenerationJob> {
+  const response = await generationRequest("/v1/videos", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -37,14 +40,23 @@ export async function createVideo(body: VideoGenerationRequest, signal?: AbortSi
 }
 
 /** Cancels a running job, or deletes a finished one. */
-export async function deleteVideo(id: string): Promise<void> {
+export function deleteVideo(id: string): Promise<void> {
+  return withDeleteTimeout(async (signal) => {
+    await generationRequest(jobPath(id), { method: "DELETE", signal }, true);
+  });
+}
+
+export async function withDeleteTimeout(remove: (signal: AbortSignal) => Promise<void>): Promise<void> {
   const deadline = new AbortController();
   const timer = setTimeout(
-    () => deadline.abort(new Error("The server did not confirm that the video was deleted.")),
-    VIDEO_DELETE_TIMEOUT_MS
+    () => deadline.abort(new Error("The server did not confirm that the job was discarded.")),
+    GENERATION_DELETE_TIMEOUT_MS
   );
   try {
-    await request(`/${encodeURIComponent(id)}`, { method: "DELETE", signal: deadline.signal });
+    await remove(deadline.signal);
+  } catch (err) {
+    // An expired job is already gone. Keep other failures visible for retry.
+    if (!(err instanceof GenerationJobNotFoundError)) throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -52,35 +64,46 @@ export async function deleteVideo(id: string): Promise<void> {
 
 /** Downloading also tells llama-swap that it may swap the model out. */
 export async function downloadVideo(id: string, signal?: AbortSignal): Promise<Blob> {
-  const response = await request(`/${encodeURIComponent(id)}/content`, { signal });
+  const response = await generationRequest(`${jobPath(id)}/content`, { signal }, true);
   return response.blob();
 }
 
 /** Polls a job until it completes. Rejects when it fails or disappears. */
 export async function waitForVideo(
   id: string,
-  onUpdate: (job: VideoJob) => void,
+  onUpdate: (job: GenerationJob) => void,
   signal: AbortSignal
 ): Promise<void> {
+  await pollGenerationJob(async () => {
+    const response = await generationRequest(jobPath(id), { signal, cache: "no-store" }, true);
+    return await response.json() as GenerationJob;
+  }, onUpdate, signal);
+}
+
+/** Calls read until it returns a completed job, and returns that. */
+export async function pollGenerationJob<T extends GenerationJob>(
+  read: () => Promise<T>,
+  onUpdate: (job: GenerationJob) => void,
+  signal: AbortSignal
+): Promise<T> {
   let failures = 0;
   while (true) {
-    let job: VideoJob | undefined;
+    let job: T | undefined;
     try {
-      const response = await request(`/${encodeURIComponent(id)}`, { signal, cache: "no-store" });
-      job = await response.json() as VideoJob;
+      job = await read();
       failures = 0;
     } catch (error) {
       signal.throwIfAborted();
-      if (error instanceof VideoNotFoundError || ++failures >= MAX_POLL_FAILURES) throw error;
+      if (error instanceof GenerationJobNotFoundError || ++failures >= MAX_POLL_FAILURES) throw error;
     }
     if (job) {
       onUpdate(job);
-      if (job.status === "completed") return;
+      if (job.status === "completed") return job;
       if (job.status !== "queued" && job.status !== "in_progress") {
-        throw new Error(job.error?.message || `Video generation ended as ${job.status}`);
+        throw new Error(job.error?.message || `Generation ended as ${job.status}`);
       }
     }
-    await sleep(VIDEO_POLL_MS, signal);
+    await sleep(GENERATION_POLL_MS, signal);
   }
 }
 

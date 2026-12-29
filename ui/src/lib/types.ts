@@ -544,16 +544,22 @@ export interface VideoGenerationRequest {
   seconds?: string;
 }
 
-/** A /v1/videos job. */
-export interface VideoJob {
+export type VideoApiMode = "openai" | "sdcpp";
+
+/** An OpenAI video or SD.cpp image or video job. */
+export interface GenerationJob {
   id: string;
   status: "queued" | "in_progress" | "completed" | "failed" | (string & {});
   progress?: number;
+  /** What the server is doing, when it says so. */
+  stage?: string;
+  /** The URL of a preview while the job is running. */
+  preview?: string;
   error?: { code?: string; message?: string } | null;
 }
 
 // SDAPI types (stable-diffusion.cpp)
-export type ImageApiMode = "openai" | "sdapi";
+export type ImageApiMode = "openai" | "sdapi" | "sdcpp";
 
 export interface SdApiLora {
   name: string;
